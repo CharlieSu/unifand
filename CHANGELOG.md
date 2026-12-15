@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/) —
 with the pre-1.0 caveat that minor version bumps may carry breaking changes
 (protocol/metric shape changes), called out explicitly below.
 
+## [0.7.1](https://github.com/CharlieSu/unifand/compare/v0.7.0...v0.7.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **deps:** update rust docker tag to v1.100.1 ([#83](https://github.com/CharlieSu/unifand/issues/83)) ([8e1884e](https://github.com/CharlieSu/unifand/commit/8e1884e81ea82e3df3458266122c19ddbe4d4c59))
+* **deps:** update rust:1.100.0-slim-trixie docker digest to 3b199fd ([#74](https://github.com/CharlieSu/unifand/issues/74)) ([6de962c](https://github.com/CharlieSu/unifand/commit/6de962c2a0a4d991d56fc5eb3724973622053ee8))
+
 ## [0.7.0](https://github.com/CharlieSu/unifand/compare/v0.6.6...v0.7.0) (2026-11-21)
 
 
