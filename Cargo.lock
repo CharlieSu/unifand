@@ -494,6 +494,7 @@ dependencies = [
  "libc",
  "log",
  "nvml-wrapper",
+ "nvml-wrapper-sys",
  "serde",
  "serde_ignored",
  "signal-hook",

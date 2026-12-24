@@ -71,6 +71,7 @@ pub struct SignalReadings {
     pub thermal_margin_c: Option<f64>,
     pub mem_temp_c: Option<f64>,
     pub throttle: ThrottleFlags,
+    pub throttle_counters: ThrottleCounters,
 }
 
 /// Snapshot of NVML throttle-reason bits relevant to fan control.
@@ -94,6 +95,43 @@ impl ThrottleFlags {
             ThrottleReason::HwPowerBrake => self.hw_power_brake,
             ThrottleReason::SwPowerCap => self.sw_power_cap,
         })
+    }
+}
+
+/// NVML's cumulative time-throttled counters, in nanoseconds since the driver
+/// loaded. `None` where the card or driver does not report one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThrottleCounters {
+    pub sw_thermal_ns: Option<u64>,
+    pub hw_thermal_ns: Option<u64>,
+    pub hw_power_brake_ns: Option<u64>,
+    pub sw_power_cap_ns: Option<u64>,
+}
+
+/// Turns the counters into "throttled since the previous tick". The reason
+/// bits are sampled once per tick, so an event that starts and ends between
+/// two ticks shows up only here.
+#[derive(Debug, Default)]
+pub struct ThrottleCounterTracker {
+    last: ThrottleCounters,
+}
+
+impl ThrottleCounterTracker {
+    /// Reasons whose counter grew since the last call. A counter's first
+    /// reading only sets the baseline (it includes everything since the driver
+    /// loaded), and a counter that went backwards (driver reload) sets a new
+    /// one. A missed reading keeps the old baseline.
+    pub fn update(&mut self, now: &ThrottleCounters) -> ThrottleFlags {
+        fn grew(last: &mut Option<u64>, now: Option<u64>) -> bool {
+            let Some(n) = now else { return false };
+            last.replace(n).is_some_and(|l| n > l)
+        }
+        ThrottleFlags {
+            sw_thermal: grew(&mut self.last.sw_thermal_ns, now.sw_thermal_ns),
+            hw_thermal: grew(&mut self.last.hw_thermal_ns, now.hw_thermal_ns),
+            hw_power_brake: grew(&mut self.last.hw_power_brake_ns, now.hw_power_brake_ns),
+            sw_power_cap: grew(&mut self.last.sw_power_cap_ns, now.sw_power_cap_ns),
+        }
     }
 }
 
@@ -912,6 +950,52 @@ mod tests {
         assert_eq!(fusion3.target, Some(90));
         assert!(!fusion3.floor_applied);
         assert_eq!(fusion3.winner, Some(SignalKind::GpuTemp));
+    }
+
+    // -- ThrottleCounterTracker --------------------------------------------
+
+    fn thermal_ns(ns: Option<u64>) -> ThrottleCounters {
+        ThrottleCounters {
+            sw_thermal_ns: ns,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn counter_tracker_reports_only_growth() {
+        let mut t = ThrottleCounterTracker::default();
+        // The first reading is history from before unifand started.
+        assert!(!t.update(&thermal_ns(Some(5_000))).sw_thermal);
+        assert!(!t.update(&thermal_ns(Some(5_000))).sw_thermal);
+        let f = t.update(&thermal_ns(Some(5_001)));
+        assert!(f.sw_thermal);
+        assert!(!f.hw_thermal && !f.hw_power_brake && !f.sw_power_cap);
+        assert!(!t.update(&thermal_ns(Some(5_001))).sw_thermal);
+    }
+
+    #[test]
+    fn counter_tracker_survives_gaps_and_resets() {
+        let mut t = ThrottleCounterTracker::default();
+        t.update(&thermal_ns(Some(5_000)));
+        // Missed reading, then growth across the gap still counts.
+        assert!(!t.update(&thermal_ns(None)).sw_thermal);
+        assert!(t.update(&thermal_ns(Some(6_000))).sw_thermal);
+        // Driver reload: a new baseline, not an event.
+        assert!(!t.update(&thermal_ns(Some(10))).sw_thermal);
+        assert!(t.update(&thermal_ns(Some(11))).sw_thermal);
+    }
+
+    #[test]
+    fn counter_growth_respects_configured_reasons() {
+        let mut t = ThrottleCounterTracker::default();
+        let cap = |ns| ThrottleCounters {
+            sw_power_cap_ns: Some(ns),
+            ..Default::default()
+        };
+        t.update(&cap(1));
+        let f = t.update(&cap(2));
+        assert!(f.sw_power_cap);
+        assert!(!f.any_of(&[ThrottleReason::SwThermal, ThrottleReason::HwThermal]));
     }
 
     // -- ThrottleLatch -----------------------------------------------------
