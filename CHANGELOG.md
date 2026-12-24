@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/) —
 with the pre-1.0 caveat that minor version bumps may carry breaking changes
 (protocol/metric shape changes), called out explicitly below.
 
+## [0.8.0](https://github.com/CharlieSu/unifand/compare/v0.7.1...v0.8.0) (2026-12-24)
+
+
+### Features
+
+* count time-throttled counters and support the GPU Operator's NRI mode ([#88](https://github.com/CharlieSu/unifand/issues/88)) ([90b8d63](https://github.com/CharlieSu/unifand/commit/90b8d6359239a0f79e4e2072d7d3e1ac5a1425bb))
+
+
+### Bug Fixes
+
+* **deps:** update rust:1.100.1-slim-trixie docker digest to bdf548b ([#85](https://github.com/CharlieSu/unifand/issues/85)) ([a47d32a](https://github.com/CharlieSu/unifand/commit/a47d32a5e91b935d9aa03af615b895a9dfba7dd8))
+
 ## [0.7.1](https://github.com/CharlieSu/unifand/compare/v0.7.0...v0.7.1) (2026-12-22)
 
 
