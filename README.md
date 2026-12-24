@@ -106,8 +106,13 @@ related but different protocols and are not supported yet — PRs welcome.
 kubectl apply -k deploy/overlays/nodename
 ```
 
-GPU temperature needs the NVIDIA container toolkit's `nvidia` RuntimeClass —
-uncomment the `nvidia-gpu` component in your overlay's `kustomization.yaml`.
+GPU readings need the NVIDIA libraries inside the pod. Add one of these
+components in your overlay's `kustomization.yaml`:
+
+| Component | Use it when |
+|---|---|
+| `nvidia-gpu` | the node has an `nvidia` RuntimeClass and runtime handler |
+| `nvidia-gpu-nri` | the GPU Operator's toolkit runs in NRI mode, with no RuntimeClass (e.g. Talos 1.15 and later). Also add unifand's namespace to the toolkit's `NRI_MANAGEMENT_CDI_DEVICE_NAMESPACES`; without that the pod silently gets no GPU |
 
 The base image tag is `ghcr.io/charliesu/unifand:latest` with
 `imagePullPolicy: IfNotPresent` — after the first pull on a node, that
@@ -364,7 +369,10 @@ The signals, and what was actually measured about them (RTX 5090 FE,
   that is why the throttle floor below exists.
 - **The throttle floor** (`[signals.throttle]`) raises applied duty to at
   least `floor_duty` while the GPU reports any configured throttle reason,
-  and holds it for `hold_secs` after the last assertion (anti-flap). It is
+  and holds it for `hold_secs` after the last assertion (anti-flap). The
+  reason bits are sampled once per tick; where the driver has time-throttled
+  counters, a counter that grew since the previous tick counts too, so
+  throttling that starts and ends between two ticks still raises the floor. It is
   a safety net, not a routine control path: no thermal throttle bit was
   ever observed asserting, even at 84 °C with 5 °C of headroom.
   `sw_power_cap` is deliberately excluded from the default `reasons` —
@@ -459,6 +467,7 @@ nothing (e.g. RPM reads kept failing) is retried after 1 h.
 | `unifand_control_signal` | `signal` | One-hot: 1 for the signal driving the applied duty, 0 for the others (all 0 on a floor-only tick) |
 | `unifand_gpu_power_limit_watts` | — | Enforced GPU power limit — join against `unifand_signal_value{signal="gpu_power"}` for percent-of-limit dashboards regardless of curve unit |
 | `unifand_throttle_active` | `reason=sw_thermal\|hw_thermal\|hw_power_brake\|sw_power_cap` | NVML throttle reason currently asserted |
+| `unifand_throttle_seconds_total` | `reason` (as above) | Time the GPU has spent throttled since the driver loaded; also counts events too short for `unifand_throttle_active` to catch. A reason the driver has no counter for emits no series |
 | `unifand_throttle_floor_active` | — | 1 while the throttle floor is raising applied duty (including its hold window) |
 | `unifand_signal_errors_total` | `signal` (incl. `throttle`) | Real read failures per signal; `NotSupported` is not counted — it means the signal is absent |
 | `unifand_selftest_running` | — | 1 while a self-test sweep is holding fans at 100% — **present only when `[selftest]` is enabled** (its presence tells your rules the feature is on) |
@@ -505,7 +514,7 @@ show `gpu(nvml)=true` — which they will. Tracked upstream in
 closed by a migration to CDI — the line persists for any cluster still using
 the legacy `runtimeClassName: nvidia` + env-var flow (as this project's
 `nvidia-gpu` component does) and goes away only if your cluster adopts the
-CDI device flow. (The
+CDI device flow (the `nvidia-gpu-nri` component). (The
 severe form of the same bug segfaults GPU containers on older
 `nvidia-container-toolkit-lts` versions — if unifand *crashes* at startup on
 Talos rather than just logging this line, read that issue.)
@@ -635,11 +644,10 @@ but we ship one image.
   always runs sensor-less — permanent `fallback_duty` and a Fault LED
   signature (see Troubleshooting). Safe, but not closed-loop.
 - Thermal margin is computed as `temperature_threshold(GpuMax) − die_temp`.
-  NVML's dedicated T.Limit fields (193/194/196) are unreadable through
-  `nvml-wrapper` 0.12.1 — the driver reports a value type the crate's
-  `SampleValue` enum can't decode. A crate limitation, not a hardware one
-  (`nvidia-smi` reads them fine); the computed path is equivalent on
-  static-limit cards.
+  NVML's T.Limit fields (193/194/196) hold the card's fixed limits, not the
+  current headroom. The driver's own headroom reading is printed by
+  `--probe-gpu` as `margin_temperature_c`, to compare; the control loop does
+  not use it.
 - LED animations are used only where they carry meaning (the alarm ladder);
   decorative effects (rainbow, meteor-for-fun) are deliberately out of scope —
   it's a gauge, not a light show.

@@ -1,0 +1,36 @@
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: unifand
+  namespace: unifand
+spec:
+  template:
+    metadata:
+      annotations:
+        nvidia.cdi.k8s.io/container.unifand: management.nvidia.com/gpu=all
+    spec:
+      initContainers:
+        # A container created before the toolkit is up gets no GPU and no error,
+        # e.g. after a reboot. Give up after 5 minutes: fans that follow the CPU
+        # only (unifand_degraded = 1) beat no fan control.
+        - name: wait-for-gpu-toolkit
+          image: docker.io/library/busybox:1.38.0
+          command:
+            - sh
+            - -c
+            - |
+              for i in $(seq 60); do
+                [ -f /validations/toolkit-ready ] && exit 0
+                sleep 5
+              done
+              echo "GPU toolkit not ready after 5 minutes, starting without the GPU"
+          volumeMounts:
+            - name: nvidia-validations
+              mountPath: /validations
+              readOnly: true
+      volumes:
+        - name: nvidia-validations
+          hostPath:
+            path: /run/nvidia/validations
+            type: DirectoryOrCreate

@@ -1,4 +1,4 @@
-use crate::signals::{SignalKind, ThrottleFlags};
+use crate::signals::{SignalKind, ThrottleCounters, ThrottleFlags};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,6 +28,7 @@ struct State {
     control_signal: Option<&'static str>,
     gpu_power_limit_w: Option<f64>,
     throttle: Option<ThrottleFlags>,
+    throttle_counters: ThrottleCounters,
     throttle_floor_active: bool,
     signal_errors: BTreeMap<&'static str, u64>,
 
@@ -167,6 +168,11 @@ impl Metrics {
     /// Snapshot of NVML throttle-reason bits for this tick.
     pub fn set_throttle(&self, flags: ThrottleFlags) {
         self.state().throttle = Some(flags);
+    }
+    /// NVML's cumulative time-throttled counters. A counter the card does not
+    /// report, or that could not be read this tick, emits no series.
+    pub fn set_throttle_counters(&self, c: ThrottleCounters) {
+        self.state().throttle_counters = c;
     }
     /// 1 while the throttle floor is raising the applied duty above what the
     /// fused signals alone would command (including its hold window).
@@ -338,6 +344,25 @@ impl Metrics {
                     reason,
                     if active { 1 } else { 0 }
                 ));
+            }
+        }
+        let c = &s.throttle_counters;
+        let counters = [
+            ("sw_thermal", c.sw_thermal_ns),
+            ("hw_thermal", c.hw_thermal_ns),
+            ("hw_power_brake", c.hw_power_brake_ns),
+            ("sw_power_cap", c.sw_power_cap_ns),
+        ];
+        if counters.iter().any(|(_, ns)| ns.is_some()) {
+            out.push_str("# HELP unifand_throttle_seconds_total Time the GPU has spent throttled since the driver loaded, by NVML reason.\n# TYPE unifand_throttle_seconds_total counter\n");
+            for (reason, ns) in counters {
+                if let Some(ns) = ns {
+                    out.push_str(&format!(
+                        "unifand_throttle_seconds_total{{reason=\"{}\"}} {}\n",
+                        reason,
+                        ns as f64 / 1e9
+                    ));
+                }
             }
         }
         out.push_str("# HELP unifand_throttle_floor_active 1 while the throttle floor is raising applied duty (including hold window).\n# TYPE unifand_throttle_floor_active gauge\n");
@@ -610,6 +635,23 @@ mod tests {
     }
 
     #[test]
+    fn throttle_counters_render_seconds_and_skip_absent_reasons() {
+        let m = m();
+        m.set_throttle_counters(ThrottleCounters {
+            sw_thermal_ns: Some(0),
+            sw_power_cap_ns: Some(2_239_419_456),
+            ..Default::default()
+        });
+        let out = m.render();
+        assert!(out.contains("# TYPE unifand_throttle_seconds_total counter"));
+        assert!(out.contains("unifand_throttle_seconds_total{reason=\"sw_thermal\"} 0\n"));
+        assert!(
+            out.contains("unifand_throttle_seconds_total{reason=\"sw_power_cap\"} 2.239419456\n")
+        );
+        assert!(!out.contains("unifand_throttle_seconds_total{reason=\"hw_thermal\"}"));
+    }
+
+    #[test]
     fn throttle_metrics_render_all_four_reasons() {
         let m = m();
         m.set_throttle(ThrottleFlags {
@@ -709,6 +751,7 @@ mod tests {
             "unifand_control_signal",
             "unifand_gpu_power_limit_watts",
             "unifand_throttle_active",
+            "unifand_throttle_seconds_total",
         ] {
             assert!(
                 !out.contains(family),

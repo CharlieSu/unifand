@@ -5,7 +5,7 @@
 # via an overlay so the DaemonSet only lands on node(s) with the hub attached.
 # See deploy/overlays/nfd-usb (Node Feature Discovery) and
 # deploy/overlays/nodename for two worked examples, and
-# deploy/components/nvidia-gpu to enable GPU temperature via NVML.
+# deploy/components/nvidia-gpu (or nvidia-gpu-nri) to enable GPU readings via NVML.
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:

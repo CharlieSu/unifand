@@ -24,4 +24,5 @@ patches:
       name: unifand
 # GPU temperature via NVML? Uncomment:
 # components:
-#   - ../../components/nvidia-gpu
+#   - ../../components/nvidia-gpu       # nvidia RuntimeClass
+#   - ../../components/nvidia-gpu-nri   # or: GPU Operator toolkit in NRI mode

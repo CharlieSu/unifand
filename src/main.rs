@@ -17,7 +17,9 @@ use sensors::{
     control_temp, format_probe, should_reprobe, CpuSensor, GpuCaps, GpuSensor, MarginSource,
     POWER_LIMIT_REFRESH_TICKS, REDISCOVERY_INTERVAL_TICKS,
 };
-use signals::{fuse, SignalConditioner, SignalKind, SignalReadings, ThrottleLatch};
+use signals::{
+    fuse, SignalConditioner, SignalKind, SignalReadings, ThrottleCounterTracker, ThrottleLatch,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -45,6 +47,7 @@ struct TempReadings {
 struct SignalsRuntime {
     conditioner: SignalConditioner,
     latch: ThrottleLatch,
+    throttle_counters: ThrottleCounterTracker,
     /// GPU capability probe, `None` when no GPU sensor is present. Refreshed
     /// on GPU re-discovery (`reset_gpu` + a fresh `probe_caps`).
     caps: Option<GpuCaps>,
@@ -64,7 +67,6 @@ struct SignalsRuntime {
 fn margin_log_token(margin: MarginSource) -> String {
     match margin {
         MarginSource::GpuMaxMinusTemp { .. } => "true(GpuMaxMinusTemp)".to_string(),
-        MarginSource::TlimitField => "true(TlimitField)".to_string(),
         MarginSource::Unavailable => "false".to_string(),
     }
 }
@@ -455,6 +457,7 @@ fn main() -> Result<()> {
         Some(SignalsRuntime {
             conditioner: SignalConditioner::new(&cfg.signals),
             latch: ThrottleLatch::new(cfg.signals.throttle.hold_secs),
+            throttle_counters: ThrottleCounterTracker::default(),
             caps,
             last_tick: Instant::now(),
             ticks_since_power_limit_probe: 0,
@@ -598,7 +601,11 @@ fn main() -> Result<()> {
             let sig_now = Instant::now();
             let sig_elapsed = sig_now.duration_since(sr.last_tick).as_secs();
             sr.last_tick = sig_now;
-            let throttle_active = raw.throttle.any_of(&cfg.signals.throttle.reasons);
+            // The bit as sampled now, or time added to its counter since the
+            // previous tick (an event that ended before this sample).
+            let since_last_tick = sr.throttle_counters.update(&raw.throttle_counters);
+            let reasons = &cfg.signals.throttle.reasons;
+            let throttle_active = raw.throttle.any_of(reasons) || since_last_tick.any_of(reasons);
             let latched = sr.latch.update(throttle_active, sig_elapsed);
 
             let fusion = fuse(&cfg.signals, &cfg.curve, &cond, latched);
@@ -617,6 +624,7 @@ fn main() -> Result<()> {
                 m.set_gpu_power_limit_watts(limit);
             }
             m.set_throttle(cond.throttle);
+            m.set_throttle_counters(raw.throttle_counters);
             m.set_throttle_floor_active(fusion.floor_applied);
 
             let fusion_decision = match fusion.target {

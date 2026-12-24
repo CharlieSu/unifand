@@ -1,0 +1,25 @@
+---
+# Optional component: GPU readings via NVML, with the GPU injected by the
+# NVIDIA GPU Operator's toolkit in NRI mode (cdi.nriPluginEnabled=true). No
+# RuntimeClass is needed. Use this where the node has no `nvidia` runtime
+# handler, e.g. Talos >= 1.15. Pick this OR ../nvidia-gpu, not both.
+#
+# REQUIRED on the operator side: add unifand's namespace to the toolkit's
+# NRI_MANAGEMENT_CDI_DEVICE_NAMESPACES. In a namespace that is not listed the
+# pod starts without a GPU and without an error, and unifand follows the CPU
+# only (unifand_degraded = 1):
+#
+#   toolkit:
+#     env:
+#       - name: NRI_MANAGEMENT_CDI_DEVICE_NAMESPACES
+#         value: "unifand"
+#
+# Like ../nvidia-gpu, this never claims nvidia.com/gpu, so your GPU workloads
+# keep full use of the card.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - path: patch.yaml
+    target:
+      kind: DaemonSet
+      name: unifand

@@ -2,13 +2,14 @@ use anyhow::{Context, Result};
 use nvml_wrapper::bitmasks::device::ThrottleReasons;
 use nvml_wrapper::enum_wrappers::device::{TemperatureSensor, TemperatureThreshold};
 use nvml_wrapper::enums::device::SampleValue;
-use nvml_wrapper::error::NvmlError;
+use nvml_wrapper::error::{nvml_sym, nvml_try, NvmlError};
 use nvml_wrapper::structs::device::FieldId;
 use nvml_wrapper::sys_exports::field_id;
-use nvml_wrapper::Nvml;
+use nvml_wrapper::{Device, Nvml};
+use nvml_wrapper_sys::bindings as ffi;
 use std::path::{Path, PathBuf};
 
-use crate::signals::{SignalReadings, ThrottleFlags};
+use crate::signals::{SignalReadings, ThrottleCounters, ThrottleFlags};
 
 /// Pick the control temperature: hotter of GPU and offset CPU.
 /// Degraded (second element) when the GPU signal is unavailable.
@@ -39,20 +40,8 @@ pub fn should_reprobe(missing_or_failing: bool, ticks_since_probe: u32, interval
 pub enum MarginSource {
     #[default]
     Unavailable,
-    /// Dead on nvml-wrapper 0.12.1, BY DESIGN, and expected to STAY dead
-    /// even now that the rest of this module is wired in: NVML fields
-    /// 193/194/196 report driver value type 5, which this crate version's
-    /// `SampleValue` enum (types 0-4 only) cannot decode, so every read
-    /// comes back `Err(UnexpectedVariant(5))` (see
-    /// `docs/superpowers/plans/wave-0-findings.md`, DEFINITIVE section).
-    /// Kept for a future crate version that can decode type 5;
-    /// `probe_caps` must never select it. Do not read this as an
-    /// oversight if it's still flagged dead.
-    #[allow(dead_code)]
-    TlimitField,
-    GpuMaxMinusTemp {
-        threshold_c: f64,
-    },
+    /// `temperature_threshold(GpuMax)` minus the die temperature.
+    GpuMaxMinusTemp { threshold_c: f64 },
 }
 
 /// GPU multi-signal capabilities detected once by `GpuSensor::probe_caps`,
@@ -168,6 +157,85 @@ impl CpuSensor {
 /// can't drift as more field-based signals are added.
 const MEM_TEMP_FIELD_IDS: [FieldId; 1] = [FieldId(field_id::NVML_FI_DEV_MEMORY_TEMP)];
 
+/// NVML's cumulative time-throttled counters, in the order `throttle_counters`
+/// expects. Always the crate's constants: it remaps 251-253 for drivers
+/// >= 580.82, which renumbered them.
+const THROTTLE_COUNTER_FIELD_IDS: [FieldId; 4] = [
+    FieldId(field_id::NVML_FI_DEV_CLOCKS_EVENT_REASON_SW_THERM_SLOWDOWN),
+    FieldId(field_id::NVML_FI_DEV_CLOCKS_EVENT_REASON_HW_THERM_SLOWDOWN),
+    FieldId(field_id::NVML_FI_DEV_CLOCKS_EVENT_REASON_HW_POWER_BRAKE_SLOWDOWN),
+    FieldId(field_id::NVML_FI_DEV_CLOCKS_EVENT_REASON_SW_POWER_CAP),
+];
+
+/// Builds `ThrottleCounters` from one value per `THROTTLE_COUNTER_FIELD_IDS`
+/// entry. A missing entry is absent.
+fn throttle_counters(ns: &[Option<u64>]) -> ThrottleCounters {
+    let at = |i: usize| ns.get(i).copied().flatten();
+    ThrottleCounters {
+        sw_thermal_ns: at(0),
+        hw_thermal_ns: at(1),
+        hw_power_brake_ns: at(2),
+        sw_power_cap_ns: at(3),
+    }
+}
+
+/// Reads the time-throttled counters. The error is the first real failure;
+/// `NotSupported` on a single counter only leaves that counter absent. Old
+/// drivers and cards without the counters are normal, so callers must not
+/// treat a failure here as a failing throttle signal.
+fn read_throttle_counters(dev: &Device) -> Result<ThrottleCounters, NvmlError> {
+    let mut ns = Vec::with_capacity(THROTTLE_COUNTER_FIELD_IDS.len());
+    for sample in dev.field_values_for(&THROTTLE_COUNTER_FIELD_IDS)? {
+        ns.push(match sample.and_then(|s| s.value) {
+            Ok(SampleValue::U64(v)) => Some(v),
+            Ok(_) | Err(NvmlError::NotSupported | NvmlError::InvalidArg) => None,
+            Err(e) => return Err(e),
+        });
+    }
+    Ok(throttle_counters(&ns))
+}
+
+/// Renders one raw NVML field value. nvml-wrapper 0.13 rejects value type 5
+/// (signed int), which is how drivers report the T.Limit fields.
+fn render_signed_field(raw: &ffi::nvmlFieldValue_t) -> Result<String, String> {
+    nvml_try(raw.nvmlReturn).map_err(|e| e.to_string())?;
+    if raw.valueType == ffi::nvmlValueType_enum_NVML_VALUE_TYPE_SIGNED_INT {
+        // SAFETY: valueType says the driver filled in `siVal`.
+        Ok(format!("I32({})", unsafe { raw.value.siVal }))
+    } else {
+        Err(format!("unexpected NVML value type {}", raw.valueType))
+    }
+}
+
+/// Reads one field without nvml-wrapper's value decoding. `--probe-gpu` only.
+/// `id` is passed to the driver as is, so it must be outside 251-273.
+fn probe_signed_field(nvml: &Nvml, dev: &Device, id: u32) -> Result<String, String> {
+    let sym = nvml_sym(nvml.lib().nvmlDeviceGetFieldValues.as_ref()).map_err(|e| e.to_string())?;
+    // SAFETY: nvmlFieldValue_t is plain C data, for which all-zero is valid;
+    // the call gets exactly one element; the handle outlives the call.
+    let raw = unsafe {
+        let mut raw: ffi::nvmlFieldValue_t = std::mem::zeroed();
+        raw.fieldId = id;
+        nvml_try(sym(dev.handle(), 1, &mut raw)).map_err(|e| e.to_string())?;
+        raw
+    };
+    render_signed_field(&raw)
+}
+
+/// The driver's own headroom to the thermal limit. `--probe-gpu` only.
+fn probe_margin_temperature(nvml: &Nvml, dev: &Device) -> Result<i32, String> {
+    let sym =
+        nvml_sym(nvml.lib().nvmlDeviceGetMarginTemperature.as_ref()).map_err(|e| e.to_string())?;
+    let mut info = ffi::nvmlMarginTemperature_t {
+        // NVML_STRUCT_VERSION(MarginTemperature, 1)
+        version: std::mem::size_of::<ffi::nvmlMarginTemperature_t>() as u32 | (1 << 24),
+        marginTemperature: 0,
+    };
+    // SAFETY: `info` is a valid, versioned struct and the handle outlives the call.
+    unsafe { nvml_try(sym(dev.handle(), &mut info)) }.map_err(|e| e.to_string())?;
+    Ok(info.marginTemperature)
+}
+
 pub struct GpuSensor {
     nvml: Nvml,
 }
@@ -192,15 +260,11 @@ impl GpuSensor {
     /// multi-signal capability by attempting the read once, rather than
     /// re-probing per tick.
     ///
-    /// Margin: `MarginSource::TlimitField` (fields 193/194/196) is DEAD on
-    /// this crate version — nvml-wrapper 0.12.1's `SampleValue` enum only
-    /// decodes NVML value types 0-4, but the driver reports these fields as
-    /// type 5, so every read comes back `Err(UnexpectedVariant(5))`. This is
-    /// a crate limitation, not a hardware one (nvidia-smi reads the same
-    /// fields fine); the variant stays defined for a future crate version,
-    /// but `probe_caps` must never select it. Instead we use
-    /// `temperature_threshold(GpuMax) - temperature(Gpu)`, which the Wave 0
-    /// spike confirmed returns a clean, stable value (`Ok(90)` on this card).
+    /// Margin: `temperature_threshold(GpuMax) - temperature(Gpu)`. NVML's
+    /// T.Limit fields (193/194/196) are not an alternative: they hold the
+    /// card's fixed limits, not the current headroom. The driver's own headroom
+    /// (`nvmlDeviceGetMarginTemperature`) is shown by `--probe-gpu` for
+    /// comparison only.
     pub fn probe_caps(&self) -> GpuCaps {
         let dev = match self.nvml.device_by_index(0) {
             Ok(d) => d,
@@ -294,6 +358,13 @@ impl GpuSensor {
             if let Some(r) = classify_read(dev.current_throttle_reasons(), &mut errors.throttle) {
                 readings.throttle = throttle_flags(r);
             }
+            // An extra on top of the bits above, so a failure is only logged:
+            // it must not raise unifand_signal_errors_total{signal="throttle"},
+            // which means the bits themselves cannot be read.
+            match read_throttle_counters(&dev) {
+                Ok(c) => readings.throttle_counters = c,
+                Err(e) => log::debug!("nvml throttle counters unavailable: {e}"),
+            }
         }
 
         (readings, errors)
@@ -332,6 +403,7 @@ impl GpuSensor {
                     power_management_limit_mw: Err(msg.clone()),
                     power_limit_constraints_mw: Err(msg.clone()),
                     temperature_gpu_c: Err(msg.clone()),
+                    margin_temperature_c: Err(msg.clone()),
                     thresholds: THRESHOLD_KINDS
                         .iter()
                         .map(|&(name, _)| (name, Err(msg.clone())))
@@ -357,6 +429,7 @@ impl GpuSensor {
         let temperature_gpu_c = dev
             .temperature(TemperatureSensor::Gpu)
             .map_err(|e| e.to_string());
+        let margin_temperature_c = probe_margin_temperature(&self.nvml, &dev);
 
         let thresholds = THRESHOLD_KINDS
             .iter()
@@ -375,7 +448,7 @@ impl GpuSensor {
             dev.field_values_for(&ids)
         };
         let fields = match batched {
-            // Pad rather than zip-truncate: nvml-wrapper 0.12.1 returns exactly
+            // Pad rather than zip-truncate: nvml-wrapper returns exactly
             // one sample per requested id, but if that invariant ever changed a
             // bare zip would silently drop field lines -- and "prints every
             // field" is this tool's whole contract. A short result now shows up
@@ -391,6 +464,9 @@ impl GpuSensor {
                     .zip(samples)
                     .map(|(&(id, name), sample)| {
                         let rendered = match sample {
+                            Err(NvmlError::UnexpectedVariant(_)) => {
+                                probe_signed_field(&self.nvml, &dev, id)
+                            }
                             Ok(fv) => match fv.value {
                                 Ok(v) => Ok(format!("{v:?}")),
                                 Err(e) => Err(e.to_string()),
@@ -430,6 +506,7 @@ impl GpuSensor {
             power_management_limit_mw,
             power_limit_constraints_mw,
             temperature_gpu_c,
+            margin_temperature_c,
             thresholds,
             fields,
             throttle_raw,
@@ -453,7 +530,7 @@ const THRESHOLD_KINDS: [(&str, TemperatureThreshold); 8] = [
 
 /// Field IDs batched by `probe_snapshot` via a single `field_values_for`
 /// call, in the order the Wave 0 spike cares about them.
-const FIELD_IDS: [(u32, &str); 7] = [
+const FIELD_IDS: [(u32, &str); 11] = [
     (field_id::NVML_FI_DEV_POWER_AVERAGE, "POWER_AVERAGE"),
     (field_id::NVML_FI_DEV_POWER_INSTANT, "POWER_INSTANT"),
     (field_id::NVML_FI_DEV_MEMORY_TEMP, "MEMORY_TEMP"),
@@ -473,6 +550,22 @@ const FIELD_IDS: [(u32, &str); 7] = [
         field_id::NVML_FI_DEV_TEMPERATURE_GPU_MAX_TLIMIT,
         "GPU_MAX_TLIMIT",
     ),
+    (
+        field_id::NVML_FI_DEV_CLOCKS_EVENT_REASON_SW_THERM_SLOWDOWN,
+        "SW_THERMAL_NS",
+    ),
+    (
+        field_id::NVML_FI_DEV_CLOCKS_EVENT_REASON_HW_THERM_SLOWDOWN,
+        "HW_THERMAL_NS",
+    ),
+    (
+        field_id::NVML_FI_DEV_CLOCKS_EVENT_REASON_HW_POWER_BRAKE_SLOWDOWN,
+        "HW_POWER_BRAKE_NS",
+    ),
+    (
+        field_id::NVML_FI_DEV_CLOCKS_EVENT_REASON_SW_POWER_CAP,
+        "SW_POWER_CAP_NS",
+    ),
 ];
 
 /// Plain-data result of `GpuSensor::probe_snapshot`: everything the
@@ -487,24 +580,17 @@ pub struct ProbeSnapshot {
     pub power_management_limit_mw: Result<u32, String>,
     pub power_limit_constraints_mw: Result<(u32, u32), String>,
     pub temperature_gpu_c: Result<u32, String>,
+    pub margin_temperature_c: Result<i32, String>,
     pub thresholds: Vec<(&'static str, Result<u32, String>)>,
     pub fields: Vec<(u32, &'static str, Result<String, String>)>,
     pub throttle_raw: Result<u64, String>,
     pub throttle_reasons: Result<Vec<&'static str>, String>,
 }
 
-/// Extracts the numeric payload out of a rendered `SampleValue` debug string
-/// (e.g. `"I64(-3)"` -> `-3.0`), used for the derived-margin lines below.
-fn extract_numeric(rendered: &str) -> Option<f64> {
-    let open = rendered.find('(')?;
-    let close = rendered.rfind(')')?;
-    rendered.get(open + 1..close)?.trim().parse::<f64>().ok()
-}
-
 /// Pure formatter (no NVML) for a `ProbeSnapshot`: one `key=value` line per
 /// item, printing every field even when absent so nothing is silently
-/// suppressed. Also prints two derived margin lines when their inputs are
-/// available.
+/// suppressed. Also prints the derived margin the control loop uses when its
+/// inputs are available, to compare with the driver's `margin_temperature_c`.
 pub fn format_probe(s: &ProbeSnapshot) -> String {
     use std::fmt::Write as _;
 
@@ -529,6 +615,7 @@ pub fn format_probe(s: &ProbeSnapshot) -> String {
         s.power_limit_constraints_mw
     );
     let _ = writeln!(out, "temperature_gpu_c={:?}", s.temperature_gpu_c);
+    let _ = writeln!(out, "margin_temperature_c={:?}", s.margin_temperature_c);
 
     for (name, r) in &s.thresholds {
         let _ = writeln!(out, "threshold.{name}={r:?}");
@@ -539,15 +626,6 @@ pub fn format_probe(s: &ProbeSnapshot) -> String {
 
     let _ = writeln!(out, "throttle_raw={:?}", s.throttle_raw);
     let _ = writeln!(out, "throttle_reasons={:?}", s.throttle_reasons);
-
-    let field196 = s
-        .fields
-        .iter()
-        .find(|(_, name, _)| *name == "GPU_MAX_TLIMIT")
-        .and_then(|(_, _, r)| r.as_ref().ok());
-    if let Some(v) = field196.and_then(|rendered| extract_numeric(rendered)) {
-        let _ = writeln!(out, "derived.margin_via_field196_c={v}");
-    }
 
     let gpu_max_threshold = s
         .thresholds
@@ -641,6 +719,7 @@ mod tests {
             power_management_limit_mw: absent(),
             power_limit_constraints_mw: absent(),
             temperature_gpu_c: absent(),
+            margin_temperature_c: absent(),
             thresholds: THRESHOLD_KINDS
                 .iter()
                 .map(|&(name, _)| (name, absent()))
@@ -669,6 +748,7 @@ mod tests {
             "power_management_limit_mw=",
             "power_limit_constraints_mw=",
             "temperature_gpu_c=",
+            "margin_temperature_c=",
             "throttle_raw=",
             "throttle_reasons=",
         ] {
@@ -682,7 +762,7 @@ mod tests {
             let key = format!("field.{id}.{name}=");
             assert!(out.contains(&key), "missing line for {key}");
         }
-        // Every input is absent, so neither derived margin can be computed.
+        // Every input is absent, so the derived margin cannot be computed.
         assert!(!out.contains("derived.margin"));
     }
 
@@ -696,16 +776,42 @@ mod tests {
             (193, "SHUTDOWN_TLIMIT", absent()),
             (194, "SLOWDOWN_TLIMIT", absent()),
             (195, "MEM_MAX_TLIMIT", absent()),
-            (196, "GPU_MAX_TLIMIT", Ok("I64(-3)".to_string())),
+            (196, "GPU_MAX_TLIMIT", Ok("I32(-3)".to_string())),
         ];
 
         let out = format_probe(&snap);
-        for variant in ["U32(579310)", "F64(583.2)", "U64(0)", "I64(-3)"] {
+        for variant in ["U32(579310)", "F64(583.2)", "U64(0)", "I32(-3)"] {
             assert!(out.contains(variant), "missing rendered variant {variant}");
         }
-        // GPU_MAX_TLIMIT (field 196) is I64(-3): the derived margin line
-        // should surface that negative headroom directly.
-        assert!(out.contains("derived.margin_via_field196_c=-3"));
+        // Field 196 is a fixed limit, not the current headroom, so it must
+        // not be presented as a margin.
+        assert!(!out.contains("derived.margin"));
+    }
+
+    #[test]
+    fn signed_field_decodes_negative_limits() {
+        // SAFETY: plain C data, all-zero is valid.
+        let mut raw: ffi::nvmlFieldValue_t = unsafe { std::mem::zeroed() };
+        raw.valueType = ffi::nvmlValueType_enum_NVML_VALUE_TYPE_SIGNED_INT;
+        raw.value.siVal = -5;
+        assert_eq!(render_signed_field(&raw), Ok("I32(-5)".to_string()));
+
+        raw.valueType = ffi::nvmlValueType_enum_NVML_VALUE_TYPE_UNSIGNED_SHORT;
+        assert!(render_signed_field(&raw).is_err());
+
+        raw.valueType = ffi::nvmlValueType_enum_NVML_VALUE_TYPE_SIGNED_INT;
+        raw.nvmlReturn = ffi::nvmlReturn_enum_NVML_ERROR_NOT_SUPPORTED;
+        assert!(render_signed_field(&raw).is_err());
+    }
+
+    #[test]
+    fn throttle_counters_follow_the_field_id_order() {
+        let c = throttle_counters(&[Some(1), None, Some(3), Some(4)]);
+        assert_eq!(c.sw_thermal_ns, Some(1));
+        assert_eq!(c.hw_thermal_ns, None);
+        assert_eq!(c.hw_power_brake_ns, Some(3));
+        assert_eq!(c.sw_power_cap_ns, Some(4));
+        assert_eq!(throttle_counters(&[]), ThrottleCounters::default());
     }
 
     // -- Wave 3: NVML power, thermal margin, throttle --------------------
