@@ -36,6 +36,10 @@ spec:
           image: ghcr.io/charliesu/unifand:latest
           imagePullPolicy: IfNotPresent
           args: ["--config", "/etc/unifand/config.toml"]
+          env:
+            # One JSON object per log line, for cluster log collection.
+            - name: LOG_FORMAT
+              value: json
           ports:
             - name: metrics
               containerPort: 9877

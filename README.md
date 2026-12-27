@@ -220,6 +220,11 @@ kubectl -n unifand logs ds/unifand
 # duty -> 33% (control Some(41.1)C)
 ```
 
+Log level comes from `RUST_LOG` (env_logger syntax, default `info`).
+`LOG_FORMAT=json` writes each line as one JSON object (message, level,
+target, and the record's fields as keys) instead of plain text — the base
+DaemonSet sets it.
+
 Fans respond, LEDs take the idle color, and `:9877/metrics` starts reporting.
 
 ## Scheduling

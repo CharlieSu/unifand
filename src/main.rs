@@ -2,6 +2,7 @@ mod alarm;
 mod config;
 mod curve;
 mod hid;
+mod logging;
 mod metrics;
 mod rgb;
 mod selftest;
@@ -135,6 +136,14 @@ fn parse_args() -> Args {
     args
 }
 
+/// Node identity for structured log fields: the node name when the
+/// downward API supplies it, else the container's hostname.
+fn node_name() -> String {
+    std::env::var("NODE_NAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "unknown".to_owned())
+}
+
 fn read_temps(cpu: &Option<CpuSensor>, gpu: &Option<GpuSensor>) -> TempReadings {
     let mut cpu_read_failed = false;
     let cpu_t = cpu.as_ref().and_then(|s| {
@@ -167,7 +176,12 @@ fn apply_duty(hub: &mut hid::Hub, channels: &[u8], duty: u8, m: &metrics::Metric
     let mut ok = true;
     for &c in channels {
         if let Err(e) = hub.set_duty(c, duty) {
-            log::warn!("set_duty ch{c}: {e:#}");
+            log::warn!(
+                channel = c,
+                error:% = e,
+                event = "hid_write_error";
+                "set_duty ch{c}: {e:#}"
+            );
             m.inc_hid_errors_write();
             ok = false;
         } else {
@@ -278,10 +292,15 @@ fn sleep_interruptible(dur: Duration, term: &AtomicBool) -> bool {
 }
 
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    logging::init(&std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()));
     let args = parse_args();
     let cfg = Config::load(&args.config)?;
+    let config_path = args.config.display().to_string();
     log::info!(
+        config_path = config_path,
+        curve_points = cfg.curve.len(),
+        channels:debug = cfg.channels,
+        event = "config_loaded";
         "loaded config from {} ({} curve points, channels {:?})",
         args.config.display(),
         cfg.curve.len(),
@@ -316,6 +335,9 @@ fn main() -> Result<()> {
     let mut cpu = CpuSensor::discover();
     let mut gpu = GpuSensor::init();
     log::info!(
+        cpu_sensor = cpu.is_some(),
+        gpu_sensor = gpu.is_some(),
+        event = "sensor_discovery";
         "sensors: cpu(k10temp)={} gpu(nvml)={}",
         cpu.is_some(),
         gpu.is_some()
@@ -519,6 +541,9 @@ fn main() -> Result<()> {
     // this rather than assumed to be poll_interval_secs, so a slow loop
     // iteration (retries, HID hiccups) doesn't understate dwell time.
     let mut last_tick = Instant::now();
+    // Previous alarm ladder state name, for the from/to fields of the
+    // state-change log line. The machine starts in Normal.
+    let mut last_alarm_state: &'static str = "Normal";
 
     // Sensor re-discovery bookkeeping: a sensor that's absent, or whose reads
     // have failed 3+ ticks in a row, is retried at most every
@@ -564,7 +589,12 @@ fn main() -> Result<()> {
         selftest_last_tick = st_now;
         if selftest.begin_tick(st_elapsed) {
             ctl.force(selftest::FULL_DUTY);
-            log::info!("selftest: sweep finished; ramping down");
+            log::info!(
+                phase = "finish",
+                duration_secs = cfg.selftest.duration_secs,
+                event = "selftest";
+                "selftest: sweep finished; ramping down"
+            );
         }
 
         // THE ONE INVIOLABLE RULE: when `[signals]` is absent or disabled,
@@ -690,12 +720,17 @@ fn main() -> Result<()> {
         });
         match plan {
             selftest::Plan::Start => log::info!(
+                phase = "start",
+                duration_secs = cfg.selftest.duration_secs,
+                event = "selftest";
                 "selftest: full-tilt measurement stale; sweeping to 100% for {}s",
                 cfg.selftest.duration_secs
             ),
-            selftest::Plan::Abort => {
-                log::warn!("selftest: sweep aborted by sensor-loss fallback")
-            }
+            selftest::Plan::Abort => log::warn!(
+                phase = "abort",
+                event = "selftest";
+                "selftest: sweep aborted by sensor-loss fallback"
+            ),
             _ => {}
         }
         let sweeping = plan.sweeping();
@@ -718,7 +753,15 @@ fn main() -> Result<()> {
             if apply_duty(&mut hub, &cfg.channels, duty, &m) {
                 hub_duty = Some(duty);
                 consecutive_errors = 0;
-                log::info!("duty -> {duty}% (control {:.1?}C)", ctrl_t);
+                let node = node_name();
+                let control_temp_c = ctrl_t;
+                log::info!(
+                    duty_pct = duty,
+                    control_temp_c = control_temp_c,
+                    node = node,
+                    event = "duty_change";
+                    "duty -> {duty}% (control {:.1?}C)", ctrl_t
+                );
             } else {
                 hub_duty = None;
                 consecutive_errors += 1;
@@ -820,7 +863,14 @@ fn main() -> Result<()> {
                 fallback_active,
             };
             if let Some(name) = machine.tick_with(&inputs, &thermal_hints, elapsed) {
-                log::info!("alarm ladder state -> {name}");
+                let from = std::mem::replace(&mut last_alarm_state, name);
+                log::info!(
+                    from = from,
+                    to = name,
+                    temp_c = ctrl_t,
+                    event = "alarm_change";
+                    "alarm ladder state -> {name}"
+                );
             }
         }
         m.set_led_state(alarm_machine.as_ref().map_or(0, |am| am.state_code()));
@@ -856,7 +906,11 @@ fn main() -> Result<()> {
 
         // USB hiccup recovery: re-enumerate and re-init after repeated failures.
         if consecutive_errors >= 3 {
-            log::warn!("{consecutive_errors} consecutive HID errors; re-enumerating hub");
+            log::warn!(
+                consecutive_errors = consecutive_errors,
+                event = "hub_reenumerate";
+                "{consecutive_errors} consecutive HID errors; re-enumerating hub"
+            );
             match hid::find_hidraw() {
                 Ok(p) => match hid::Hub::open(&p) {
                     Ok(mut h) => match h.init(&cfg.channels) {
@@ -930,7 +984,7 @@ fn main() -> Result<()> {
         ) {
             ticks_since_cpu_probe = 0;
             if let Some(s) = CpuSensor::discover() {
-                log::info!("cpu sensor (re)discovered");
+                log::info!(sensor_type = "cpu", event = "sensor_discovery"; "cpu sensor (re)discovered");
                 cpu = Some(s);
                 cpu_fail_streak = 0;
             }
@@ -944,7 +998,7 @@ fn main() -> Result<()> {
         ) {
             ticks_since_gpu_probe = 0;
             if let Some(s) = GpuSensor::init() {
-                log::info!("gpu sensor (re)discovered");
+                log::info!(sensor_type = "gpu", event = "sensor_discovery"; "gpu sensor (re)discovered");
                 gpu = Some(s);
                 gpu_fail_streak = 0;
                 // Driver restarted / capability appeared mid-run: re-probe
@@ -973,6 +1027,8 @@ fn main() -> Result<()> {
     }
 
     log::info!(
+        reason = "shutdown",
+        event = "shutdown";
         "shutting down: setting fallback duty {}%",
         cfg.fallback_duty
     );
