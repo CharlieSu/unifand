@@ -401,11 +401,11 @@ pub fn serve(m: Arc<Metrics>, listen: String) {
         let server = match tiny_http::Server::http(&listen) {
             Ok(s) => s,
             Err(e) => {
-                log::error!("metrics server failed to bind {}: {}", listen, e);
+                log::error!(listen_addr:% = listen, error:% = e, event = "metrics_bind"; "metrics server failed to bind {}: {}", listen, e);
                 return;
             }
         };
-        log::info!("metrics listening on {}", listen);
+        log::info!(listen_addr:% = listen, event = "metrics_listen"; "metrics listening on {}", listen);
         for req in server.incoming_requests() {
             if req.url() == "/healthz" {
                 let (code, body) = if m.healthz() {
