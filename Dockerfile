@@ -8,7 +8,7 @@
 # which silently rolls to whatever Debian is current stable and could drift
 # ahead of the distroless runtime's glibc below). Deliberately no version
 # number in this comment: Renovate updates the FROM line, never the prose.
-FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS builder
+FROM --platform=$BUILDPLATFORM rust:1.101.0-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS builder
 ARG BUILDPLATFORM
 ARG TARGETPLATFORM
 WORKDIR /app
